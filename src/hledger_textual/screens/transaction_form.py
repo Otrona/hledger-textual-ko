@@ -1,0 +1,646 @@
+"""Transaction form modal for creating and editing transactions."""
+
+from __future__ import annotations
+
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from textual import work
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.suggester import SuggestFromList
+from textual.widgets import Button, Input, Select, Static
+
+from hledger_textual.amount_parser import (
+    extract_commodity_and_qty,
+    load_journal_commodity_styles,
+    parse_amount_str,
+)
+from hledger_textual.amountutil import describe_amount_error
+from hledger_textual.config import load_default_commodity
+from hledger_textual.dateutil import describe_iso_date_error
+from hledger_textual.hledger import (
+    HledgerError,
+    load_descriptions,
+    load_investment_cost,
+    load_investment_positions,
+)
+from hledger_textual.korean import DEFAULT_COMMODITY, is_won
+from hledger_textual.models import (
+    Amount,
+    AmountStyle,
+    Posting,
+    Transaction,
+    TransactionStatus,
+)
+from hledger_textual.screens._form_account_suggestions import FormAccountSuggestionsMixin
+from hledger_textual.screens._dirty_guard import DirtyGuardMixin
+from hledger_textual.screens.form_base import FormScreenBase
+from hledger_textual.widgets.autocomplete_input import AutocompleteInput
+from hledger_textual.widgets.constants import TRANSACTION_STATUS_OPTIONS
+from hledger_textual.widgets.date_input import DateInput
+from hledger_textual.widgets.form_field import FormField
+from hledger_textual.widgets.formatting import fmt_amount
+from hledger_textual.widgets.posting_row import PostingRow
+from hledger_textual.widgets.posting_sum import (
+    collect_posting_totals,
+    format_posting_sum,
+)
+
+
+
+def _build_commodity_data(
+    positions: list[tuple[str, Decimal, str]],
+    costs: dict[str, tuple[Decimal, str]],
+) -> dict[str, tuple[Decimal, Decimal, str]]:
+    """Build a per-commodity summary of positions and book costs.
+
+    Cross-joins positions and costs by account.  If any account contributing
+    to a commodity has no cost entry, that commodity is excluded entirely.
+
+    Args:
+        positions: ``(account, quantity, commodity)`` from
+            :func:`load_investment_positions`.
+        costs: ``{account: (cost_amount, currency)}`` from
+            :func:`load_investment_cost`.
+
+    Returns:
+        ``{commodity: (total_units, total_cost, currency)}``.
+        Commodities with zero or negative total units are excluded.
+    """
+    units: dict[str, Decimal] = {}
+    total_cost: dict[str, Decimal] = {}
+    currency_map: dict[str, str] = {}
+    excluded: set[str] = set()
+
+    for account, qty, commodity in positions:
+        if commodity in excluded:
+            continue
+        if account not in costs:
+            excluded.add(commodity)
+            units.pop(commodity, None)
+            total_cost.pop(commodity, None)
+            currency_map.pop(commodity, None)
+            continue
+        cost_amount, currency = costs[account]
+        units[commodity] = units.get(commodity, Decimal(0)) + qty
+        total_cost[commodity] = total_cost.get(commodity, Decimal(0)) + cost_amount
+        if commodity not in currency_map:
+            currency_map[commodity] = currency
+
+    result: dict[str, tuple[Decimal, Decimal, str]] = {}
+    for commodity, total_units in units.items():
+        if total_units <= 0:
+            continue
+        result[commodity] = (
+            total_units,
+            total_cost.get(commodity, Decimal(0)),
+            currency_map.get(commodity, ""),
+        )
+    return result
+
+
+
+class TransactionFormScreen(
+    FormAccountSuggestionsMixin, DirtyGuardMixin, FormScreenBase[Transaction | None]
+):
+    """Centered modal form for creating or editing a transaction."""
+
+    BINDINGS = [
+        Binding("ctrl+c", "copy_posting", "항목 복사", show=False, priority=True),
+        Binding("ctrl+v", "paste_posting", "항목 붙여넣기", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        journal_file: Path,
+        transaction: Transaction | None = None,
+        clone: bool = False,
+    ) -> None:
+        """Initialize the form modal.
+
+        Args:
+            journal_file: Path to the journal file.
+            transaction: Existing transaction to edit, or None for new.
+            clone: If True, pre-fill from *transaction* but treat as new.
+        """
+        super().__init__()
+        self.journal_file = journal_file
+        self.transaction = transaction
+        self._clone = clone
+        self.posting_count = 0
+        self.accounts: list[str] = []
+        self.commodity_data: dict[str, tuple[Decimal, Decimal, str]] = {}
+        self.commodity_styles: dict[str, AmountStyle] = load_journal_commodity_styles(self.journal_file)
+        # In-process clipboard for posting rows (Ctrl+C / Ctrl+V).
+        self._posting_clipboard: tuple[str, str] | None = None
+
+    @property
+    def default_commodity(self) -> str:
+        """Return the form's default commodity."""
+        configured = load_default_commodity()
+        if configured != DEFAULT_COMMODITY or not self.commodity_styles:
+            return configured
+        return next(iter(self.commodity_styles))
+
+    @property
+    def _has_template(self) -> bool:
+        """Whether a transaction template is available for pre-filling."""
+        return self.transaction is not None
+
+    @property
+    def is_edit(self) -> bool:
+        """Whether this form is editing an existing transaction."""
+        return self._has_template and not self._clone
+
+    def compose(self) -> ComposeResult:
+        """Create the modal form layout."""
+        if self._clone:
+            title = "거래 복제"
+        elif self.is_edit:
+            title = "거래 수정"
+        else:
+            title = "새 거래"
+
+        with Vertical(id="form-dialog"):
+            yield Static(title, id="form-title")
+
+            with VerticalScroll(id="form-scroll"):
+                initial_status = (
+                    self.transaction.status if self._has_template else TransactionStatus.UNMARKED
+                )
+                yield FormField(
+                    "날짜:",
+                    DateInput(
+                        value=self.transaction.date if self._has_template else date.today().isoformat(),
+                        id="input-date",
+                    ),
+                    required=True,
+                )
+                yield FormField(
+                    "적요:",
+                    AutocompleteInput(
+                        value=self.transaction.description if self._has_template else "",
+                        placeholder="거래 내용 (예: 편의점)",
+                        id="input-description",
+                    ),
+                    required=True,
+                )
+                yield FormField(
+                    "상태:",
+                    Select(options=TRANSACTION_STATUS_OPTIONS, value=initial_status, id="select-status"),
+                )
+                yield FormField(
+                    "코드:",
+                    Input(
+                        value=self.transaction.code if self._has_template else "",
+                        placeholder="거래 번호 (선택)",
+                        id="input-code",
+                    ),
+                    optional=True,
+                )
+                yield FormField(
+                    "메모:",
+                    Input(
+                        value=self.transaction.comment if self._has_template else "",
+                        placeholder="메모 (선택)",
+                        id="input-comment",
+                    ),
+                    optional=True,
+                )
+
+                # Postings section
+                yield Static("분개 항목*", id="postings-header")
+                yield Static(
+                    "금액은 숫자만 쓰거나(12,000) 통화를 붙여 쓰고(₩12,000, $50.00), "
+                    "주식은 단가(@)나 총액(@@)과 함께 씁니다(5 ETF @ ₩40,000). "
+                    "금액 하나를 비워 두면 자동으로 맞춰집니다.",
+                    id="postings-hint",
+                )
+                yield Static(
+                    f"기본 통화: {self.default_commodity}",
+                    id="default-commodity-hint",
+                )
+                yield Vertical(id="postings-container")
+                yield Static("", id="postings-sum")
+                yield Static("", id="cost-basis-hint")
+
+                with Horizontal(id="posting-buttons"):
+                    yield Button("\\[+] 항목 추가", id="btn-add-posting")
+                    yield Button("\\[-] 마지막 삭제", id="btn-remove-posting")
+
+            yield Static("* 필수 항목", classes="form-required-footer")
+
+            with Horizontal(id="form-buttons"):
+                yield Button("취소", variant="default", id="btn-form-cancel")
+                yield Button("저장", variant="primary", id="btn-save")
+
+    def on_mount(self) -> None:
+        """Load accounts and descriptions for autocomplete, and add initial posting rows."""
+        self._configure_account_suggestions()
+
+        try:
+            descriptions = load_descriptions(self.journal_file)
+        except HledgerError:
+            descriptions = []
+        if descriptions:
+            self.query_one("#input-description", AutocompleteInput).suggester = (
+                SuggestFromList(descriptions, case_sensitive=False)
+            )
+
+        self._load_commodity_data()
+
+        if self._has_template:
+            for i, posting in enumerate(self.transaction.postings):
+                amount_str = ""
+                commodity = self.default_commodity
+                if posting.amounts:
+                    amt = posting.amounts[0]
+                    if amt.cost is not None:
+                        # Complex amount with cost annotation: preserve as full string.
+                        amount_str = amt.format()
+                    else:
+                        amount_str = f"{amt.quantity:.{amt.style.precision}f}"
+                        commodity = amt.commodity
+                label = f"#{i + 1}:"
+                self._add_posting_row(
+                    label=label,
+                    account=posting.account,
+                    amount=amount_str,
+                    commodity=commodity,
+                    initial_amounts=posting.amounts if posting.amounts else None,
+                )
+        else:
+            default_commodity = self.default_commodity
+            self._add_posting_row(label="#1:", commodity=default_commodity)
+            self._add_posting_row(label="#2:", commodity=default_commodity)
+
+        self.call_after_refresh(self.capture_initial_state)
+        self.call_after_refresh(self._update_posting_sum)
+
+    def _add_posting_row(
+        self,
+        label: str = "",
+        account: str = "",
+        amount: str = "",
+        commodity: str = "",
+        initial_amounts: list[Amount] | None = None,
+    ) -> None:
+        """Add a new posting row to the form."""
+        container = self.query_one("#postings-container", Vertical)
+        if not label:
+            label = f"#{self.posting_count + 1}:"
+        if not commodity:
+            commodity = self.default_commodity
+        row = PostingRow(
+            label=label,
+            account=account,
+            amount=amount,
+            commodity=commodity,
+            row_index=self.posting_count,
+            account_suggestions=self.accounts,
+            initial_amounts=initial_amounts,
+        )
+        container.mount(row)
+        self.posting_count += 1
+        self.call_after_refresh(self._update_posting_sum)
+
+    def _remove_last_posting_row(self) -> None:
+        """Remove the last posting row from the form."""
+        container = self.query_one("#postings-container", Vertical)
+        rows = container.query(PostingRow)
+        if len(rows) > 0:
+            rows.last().remove()
+            self.posting_count -= 1
+            self.call_after_refresh(self._update_posting_sum)
+
+    @work(thread=True, exclusive=True)
+    def _load_commodity_data(self) -> None:
+        """Load investment positions and costs in a background thread."""
+        try:
+            positions = load_investment_positions(self.journal_file)
+            costs = load_investment_cost(self.journal_file)
+            data = _build_commodity_data(positions, costs)
+        except HledgerError:
+            data = {}
+        self.app.call_from_thread(self._set_commodity_data, data)
+
+    def _set_commodity_data(self, data: dict[str, tuple[Decimal, Decimal, str]]) -> None:
+        """Update commodity data and refresh any already-typed amount hints.
+
+        Args:
+            data: Commodity summary from :func:`_build_commodity_data`.
+        """
+        self.commodity_data = data
+        hint_widget = self.query_one("#cost-basis-hint", Static)
+        container = self.query_one("#postings-container", Vertical)
+        for row in container.query(PostingRow):
+            amount_input = row.query_one(f"#amount-{row.row_index}", Input)
+            parsed = extract_commodity_and_qty(amount_input.value, self.commodity_styles)
+            if parsed:
+                qty, commodity, proceeds = parsed
+                hint = self._build_cost_hint(commodity, qty, proceeds)
+                if hint:
+                    hint_widget.update(hint)
+                    hint_widget.add_class("visible")
+                    return
+        hint_widget.update("")
+        hint_widget.remove_class("visible")
+
+    def _build_cost_hint(
+        self,
+        commodity: str,
+        qty: Decimal,
+        proceeds: Decimal | None = None,
+    ) -> str:
+        """Build a cost basis hint string for a commodity and quantity.
+
+        When ``qty`` is negative (a sell) and ``proceeds`` are provided, the
+        capital gain or loss is appended to the hint.
+
+        Args:
+            commodity: The commodity ticker (e.g. ``'XEON'``).
+            qty: Signed quantity (negative = sell, positive = buy).
+            proceeds: Total sale proceeds when a cost annotation is present.
+
+        Returns:
+            A formatted hint string, or empty string if commodity not in data.
+        """
+        if commodity not in self.commodity_data:
+            return ""
+        total_units, total_cost, currency = self.commodity_data[commodity]
+        avg_cost = total_cost / total_units
+        abs_qty = abs(qty)
+        cost_basis = abs_qty * avg_cost
+
+        def _fmt(d: Decimal) -> str:
+            return format(d.normalize(), "f")
+
+        def _money(d: Decimal) -> str:
+            return fmt_amount(d, currency) if is_won(currency) else f"{currency}{d:.2f}"
+
+        hint = (
+            f"{commodity}: 보유 {_fmt(total_units)} · "
+            f"평균 단가 {_money(avg_cost)} · "
+            f"{_fmt(abs_qty)} 단위의 취득가 ≈ {_money(cost_basis)}"
+        )
+
+        if qty < 0 and proceeds is not None:
+            gain = proceeds - cost_basis
+            sign = "+" if gain >= 0 else ""
+            hint += f" · 손익 ≈ {sign}{_money(gain)}"
+
+        return hint
+
+    def _parse_posting_amount(
+        self, text: str, commodity: str
+    ) -> tuple[Decimal, str] | None:
+        """Parse a posting amount for the running sum, or None if invalid."""
+        amount = parse_amount_str(
+            text,
+            commodity or self.default_commodity,
+            self.commodity_styles,
+        )
+        if amount is None:
+            return None
+        return amount.quantity, amount.commodity
+
+    def _update_posting_sum(self) -> None:
+        """Recompute the running balance shown under the posting rows."""
+        if not self.is_attached or not self.query("#postings-sum"):
+            return
+        widget = self.query_one("#postings-sum", Static)
+        rows = list(self.query_one("#postings-container", Vertical).query(PostingRow))
+        totals, incomplete = collect_posting_totals(rows, self._parse_posting_amount)
+        widget.update(
+            format_posting_sum(totals, incomplete, self.default_commodity)
+        )
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Update the running balance and cost basis hint on amount changes.
+
+        Args:
+            event: The Input.Changed event from any input in the form.
+        """
+        if not event.input.id or not event.input.id.startswith("amount-"):
+            return
+        self._update_posting_sum()
+        hint_widget = self.query_one("#cost-basis-hint", Static)
+        parsed = extract_commodity_and_qty(event.value, self.commodity_styles)
+        if parsed:
+            qty, commodity, proceeds = parsed
+            hint = self._build_cost_hint(commodity, qty, proceeds)
+            if hint:
+                hint_widget.update(hint)
+                hint_widget.add_class("visible")
+                return
+        hint_widget.update("")
+        hint_widget.remove_class("visible")
+
+    def _on_extra_button(self, event: Button.Pressed) -> bool:
+        """Handle posting-row buttons; Save/Cancel are routed by the base."""
+        match event.button.id:
+            case "btn-add-posting":
+                self._add_posting_row()
+            case "btn-remove-posting":
+                self._remove_last_posting_row()
+            case _:
+                return False
+        return True
+
+    def _focused_posting_row(self) -> PostingRow | None:
+        """Return the posting row that contains the focused widget, if any."""
+        node = self.focused
+        while node is not None:
+            if isinstance(node, PostingRow):
+                return node
+            node = node.parent
+        return None
+
+    def action_copy_posting(self) -> None:
+        """Copy the focused posting row into the in-process clipboard."""
+        row = self._focused_posting_row()
+        if row is None or not row.account:
+            self.notify("복사할 항목을 먼저 선택해 주세요", severity="warning", timeout=3)
+            return
+        self._posting_clipboard = row.copy_values()
+        self.notify("항목을 복사했습니다", timeout=2)
+
+    def action_paste_posting(self) -> None:
+        """Paste the copied posting into the focused row, or into a new row."""
+        if self._posting_clipboard is None:
+            self.notify("붙여넣을 항목이 없습니다", severity="warning", timeout=3)
+            return
+        account, amount = self._posting_clipboard
+        row = self._focused_posting_row()
+        if row is None:
+            self._add_posting_row(account=account, amount=amount)
+        else:
+            row.set_values(account, amount)
+        self.notify("항목을 붙여넣었습니다", timeout=2)
+
+    @staticmethod
+    def _reuse_initial_amounts(row: PostingRow) -> list[Amount] | None:
+        """Return the original amounts if *row*'s input is semantically unchanged.
+
+        Preserves the original :class:`AmountStyle` (decimal mark, digit
+        grouping, commodity side) when editing a transaction without modifying
+        the amount field.  This avoids round-tripping through
+        :func:`parse_amount_str`, which would otherwise reset the style to a
+        US-formatted default and — in journals declaring European formatting
+        via a ``commodity`` directive — cause hledger to re-interpret the
+        rewritten amount, scaling it by 100× (issue #111).
+
+        The comparison is tolerant of the :class:`AmountInput` blur
+        auto-format, which normalises simple decimals to 2 decimal places
+        (e.g. ``"10"`` → ``"10.00"``) without changing the semantic value.
+
+        Args:
+            row: The posting row whose current input should be compared
+                against the values it was initialised with.
+
+        Returns:
+            The original amounts list when the input is unchanged, otherwise
+            ``None`` to signal that the caller should re-parse the input.
+        """
+        if row.initial_amounts is None:
+            return None
+
+        if row.amount == row.initial_amount.strip():
+            return row.initial_amounts
+
+        # Tolerate blur auto-format for plain single-amount postings.
+        if len(row.initial_amounts) == 1 and row.initial_amounts[0].cost is None:
+            try:
+                if Decimal(row.amount) == row.initial_amounts[0].quantity:
+                    return row.initial_amounts
+            except InvalidOperation:
+                pass
+
+        return None
+
+    @staticmethod
+    def _omit_balancing_amount(postings: list[Posting]) -> list[Posting]:
+        """Clear the last posting's amounts when hledger can infer the balance.
+
+        Only acts when every posting has exactly one amount, all amounts share the
+        same commodity, and the amounts sum to zero.
+
+        Args:
+            postings: The list of postings to process.
+
+        Returns:
+            The (potentially modified) list of postings.
+        """
+        if len(postings) < 2:
+            return postings
+        # Every posting must have exactly one amount.
+        if not all(len(p.amounts) == 1 for p in postings):
+            return postings
+        # All commodities must be the same.
+        commodities = {p.amounts[0].commodity for p in postings}
+        if len(commodities) != 1:
+            return postings
+        # Amounts must sum to zero.
+        total = sum(p.amounts[0].quantity for p in postings)
+        if total != 0:
+            return postings
+        postings[-1].amounts = []
+        return postings
+
+    def _save(self) -> None:
+        """Validate and save the transaction."""
+        date_str = self.query_one("#input-date", Input).value.strip()
+        description = self.query_one("#input-description", Input).value.strip()
+        status = self.query_one("#select-status", Select).value
+        code = self.query_one("#input-code", Input).value.strip()
+        comment = self.query_one("#input-comment", Input).value.strip()
+
+        # Date validation
+        if not date_str:
+            self.notify("날짜를 입력해 주세요", severity="error", timeout=3)
+            return
+
+        date_error = describe_iso_date_error(date_str)
+        if date_error:
+            self.notify(
+                f"날짜 오류: {date_error}",
+                severity="error",
+                timeout=4,
+            )
+            return
+
+        # Parse postings
+        container = self.query_one("#postings-container", Vertical)
+        posting_rows = list(container.query(PostingRow))
+
+        postings: list[Posting] = []
+        for row in posting_rows:
+            account = row.account
+            if not account:
+                continue
+
+            amounts: list[Amount] = []
+            if row.amount:
+                # When the amount input is unchanged from the value the form
+                # was initialised with, reuse the original Amount objects so
+                # their AmountStyle (decimal mark, digit grouping, commodity
+                # side) is preserved.  Re-parsing the displayed string would
+                # fall back to a default US-style AmountStyle, which — on a
+                # journal that declares European formatting via a commodity
+                # directive — causes hledger to re-interpret the written
+                # amount and scale it by 100× (issue #111).
+                reused = self._reuse_initial_amounts(row)
+                if reused is not None:
+                    amounts.extend(reused)
+                else:
+                    default_commodity = row.commodity or self.default_commodity
+                    amount = parse_amount_str(row.amount, default_commodity, self.commodity_styles)
+                    if amount is None:
+                        self.notify(
+                            f"금액 오류: {describe_amount_error(row.amount)}",
+                            severity="error",
+                            timeout=5,
+                        )
+                        return
+                    amounts.append(amount)
+
+            postings.append(Posting(account=account, amounts=amounts))
+
+        postings = self._omit_balancing_amount(postings)
+
+        # Pre-save balance check: only for simple single-commodity transactions
+        # where every posting has exactly one plain amount (no cost annotation).
+        # Cross-commodity and cost-annotation cases are delegated to hledger.
+        all_plain = all(
+            len(p.amounts) == 1 and p.amounts[0].cost is None
+            for p in postings
+        )
+        if all_plain:
+            commodities = {p.amounts[0].commodity for p in postings}
+            if len(commodities) == 1:
+                total = sum(p.amounts[0].quantity for p in postings)
+                if total != 0:
+                    commodity_sym = next(iter(commodities))
+                    self.notify(
+                        f"차변과 대변이 맞지 않습니다. 차액: {fmt_amount(total, commodity_sym)}. "
+                        "금액 하나를 비워 두면 자동으로 맞춰집니다. "
+                        "차액을 넣을 항목을 추가해도 됩니다.",
+                        severity="error",
+                        timeout=6,
+                    )
+                    return
+
+        transaction = Transaction(
+            index=0,
+            date=date_str,
+            description=description,
+            status=status if isinstance(status, TransactionStatus) else TransactionStatus.UNMARKED,
+            code=code,
+            comment=comment,
+            postings=postings,
+        )
+
+        self.dismiss(transaction)

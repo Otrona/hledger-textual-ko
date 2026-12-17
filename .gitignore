@@ -1,0 +1,38 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Backup files
+*.bak
+# Ignore all hledger journal files
+*.journal
+# Vendored hledger UI-matrix fixtures (GPL-3.0, see tests/fixtures/matrix/README.md)
+!tests/fixtures/matrix/*.journal
+# Korean edition: files the app and README need
+!src/hledger_textual/data/*.journal
+!examples/**/*.journal
+!tests/**/*.journal
+.ruff_cache/
+coverage.json

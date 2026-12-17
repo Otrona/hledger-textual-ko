@@ -1,0 +1,208 @@
+"""Combined help and about screen with tabbed Shortcuts / About sections."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from textual import work
+from textual.app import ComposeResult
+from textual.binding import Binding
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Static, TabPane, TabbedContent
+
+from hledger_textual.fileutil import short_path
+from hledger_textual.hledger import HledgerError, get_hledger_version, load_journal_stats
+from hledger_textual.korean import pad
+from hledger_textual.widgets.constants import KEY_LABELS
+
+
+def _row(key: str, desc: str) -> str:
+    """Format a single shortcut row with fixed-width key column."""
+    return f"  {pad(key, 14)}{desc}"
+
+
+def _info_row(label: str, value: str) -> str:
+    """Format a key-value row with a dim label for the about section."""
+    return f"  [dim]{pad(label, 14)}[/dim]{value}"
+
+
+def _format_key(key: str) -> str:
+    """Render a Textual binding key for humans (``slash`` -> ``/``)."""
+    return " / ".join(
+        KEY_LABELS.get(part, part) for part in key.split(",") if part.strip()
+    )
+
+
+def _binding_rows(bindings) -> list[tuple[str, str]]:
+    """Turn a BINDINGS list into ``(keys, description)`` rows.
+
+    Bindings that share a description (``e`` and ``Enter`` for Edit) are
+    merged into one row, in the order they are declared.
+    """
+    merged: dict[str, list[str]] = {}
+    for binding in bindings:
+        if not binding.description:
+            continue
+        merged.setdefault(binding.description, []).append(_format_key(binding.key))
+    return [(" / ".join(keys), description) for description, keys in merged.items()]
+
+
+def help_sections() -> list[tuple[str, list[tuple[str, str]]]]:
+    """Build the shortcut sections from the live BINDINGS declarations.
+
+    Importing the panes here (rather than at module level) keeps this module
+    out of the app's import cycle.
+
+    Returns:
+        A list of ``(section title, [(keys, description), ...])`` pairs.
+    """
+    from hledger_textual.app import HledgerTuiApp
+    from hledger_textual.screens.recurring_form import RecurringFormScreen
+    from hledger_textual.screens.transaction_form import TransactionFormScreen
+    from hledger_textual.widgets.accounts_pane import AccountsPane
+    from hledger_textual.widgets.budget_pane import BudgetPane
+    from hledger_textual.widgets.recurring_pane import RecurringPane
+    from hledger_textual.widgets.reports_pane import ReportsPane
+    from hledger_textual.widgets.summary_pane import SummaryPane
+    from hledger_textual.widgets.transactions_pane import TransactionsPane
+
+    groups = [
+        ("공통", HledgerTuiApp.BINDINGS),
+        ("요약", SummaryPane.BINDINGS),
+        ("계정", AccountsPane.BINDINGS),
+        ("거래내역", TransactionsPane.BINDINGS),
+        ("예산", BudgetPane.BINDINGS),
+        ("반복 거래", RecurringPane.BINDINGS),
+        ("보고서", ReportsPane.BINDINGS),
+        ("거래 입력", TransactionFormScreen.BINDINGS),
+        ("반복 거래 입력", RecurringFormScreen.BINDINGS),
+    ]
+    return [(title, _binding_rows(bindings)) for title, bindings in groups]
+
+
+def _build_help_text() -> str:
+    """Build the full help text with aligned columns."""
+    parts: list[str] = [
+        "[dim]단축키는 한/영 키로 영문 입력 상태에서 눌러 주세요.[/dim]",
+        "",
+    ]
+    for title, rows in help_sections():
+        parts.append(f"[b]{title}[/b]")
+        for key, description in rows:
+            parts.append(_row(key, description))
+        parts.append("")
+    return "\n".join(parts).rstrip()
+
+
+def _fmt_size(n: int) -> str:
+    """Format a file size in bytes to a human-readable string."""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / 1024 / 1024:.1f} MB"
+
+
+class HelpScreen(ModalScreen[None]):
+    """Modal with two tabs: Shortcuts and About."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss_help", "닫기"),
+        Binding("question_mark", "dismiss_help", "닫기"),
+    ]
+
+    def __init__(self, journal_file: Path | None = None) -> None:
+        """Initialize the help screen.
+
+        Args:
+            journal_file: Path to the journal file (for about info).
+        """
+        super().__init__()
+        self.journal_file = journal_file
+
+    def compose(self) -> ComposeResult:
+        """Create the tabbed help dialog."""
+        with Vertical(id="help-dialog"):
+            yield Static("도움말", id="help-title")
+            with TabbedContent(id="help-tabs"):
+                with TabPane("단축키", id="help-tab-shortcuts"):
+                    with VerticalScroll(id="help-shortcuts-scroll"):
+                        yield Static(_build_help_text(), id="help-content")
+                with TabPane("정보", id="help-tab-about"):
+                    with VerticalScroll(id="help-about-scroll"):
+                        yield Static(
+                            "[dim]불러오는 중…[/dim]", id="help-about-section"
+                        )
+            yield Static(
+                "[b]Esc[/b] 또는 [b]?[/b] 키로 닫기", id="help-footer"
+            )
+
+    def on_mount(self) -> None:
+        """Load about info if journal file is available."""
+        if self.journal_file is not None:
+            self._load_about_info()
+
+    @work(thread=True, exclusive=True, group="help-about")
+    def _load_about_info(self) -> None:
+        """Load journal and app metadata in a background thread."""
+        import importlib.metadata
+
+        from hledger_textual.git import git_branch, git_status_summary, is_git_repo
+        from hledger_textual.prices import get_pricehist_version, has_pricehist
+
+        lines: list[str] = []
+
+        # App version
+        try:
+            meta = importlib.metadata.metadata("hledger-textual")
+            version = meta.get("Version", "?")
+        except importlib.metadata.PackageNotFoundError:
+            version = "?"
+        lines.append(_info_row("버전", version))
+
+        # hledger version
+        hledger_version = get_hledger_version()
+        lines.append(_info_row("hledger", hledger_version))
+
+        # pricehist
+        ph_version = get_pricehist_version() if has_pricehist() else "설치되지 않음"
+        lines.append(_info_row("pricehist", ph_version))
+
+        lines.append("")
+
+        # Journal info
+        assert self.journal_file is not None
+        short = short_path(self.journal_file)
+        lines.append(_info_row("분개장", short))
+
+        try:
+            size_str = _fmt_size(self.journal_file.stat().st_size)
+            lines.append(_info_row("크기", size_str))
+        except OSError:
+            pass
+
+        try:
+            stats = load_journal_stats(self.journal_file)
+            lines.append(_info_row("거래", str(stats.transaction_count)))
+            lines.append(_info_row("계정", str(stats.account_count)))
+            if stats.commodities:
+                lines.append(_info_row("통화·종목", ", ".join(stats.commodities)))
+        except HledgerError:
+            pass
+
+        # Git info
+        if is_git_repo(self.journal_file):
+            branch = git_branch(self.journal_file)
+            status = git_status_summary(self.journal_file)
+            lines.append("")
+            lines.append(_info_row("Git", f"{branch} \u00b7 {status}"))
+
+        self.app.call_from_thread(
+            self.query_one("#help-about-section", Static).update,
+            "\n".join(lines),
+        )
+
+    def action_dismiss_help(self) -> None:
+        """Close the help screen."""
+        self.dismiss(None)

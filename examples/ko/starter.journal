@@ -1,0 +1,33 @@
+; 새로 가계부를 시작할 때 쓰는 빈 분개장입니다.
+; 이 파일을 복사해서 쓰세요:  cp examples/ko/starter.journal ~/가계부.journal
+
+; 원화 표기 (이 줄이 있어야 12,000을 만 이천 원으로 읽습니다. 지우지 마세요)
+commodity ₩1,000.
+
+; --- 계정 (필요한 대로 고치거나 추가하세요) ---
+account 자산                    ; type: A
+account 자산:현금               ; type: C
+account 자산:예금               ; type: C
+account 자산:예금:주거래통장
+account 자산:적금
+account 자산:투자
+account 부채                    ; type: L
+account 부채:신용카드
+account 부채:대출
+account 자본                    ; type: E
+account 자본:기초잔액
+account 수입                    ; type: R
+account 수입:급여
+account 수입:이자
+account 수입:기타
+account 비용                    ; type: X
+account 비용:식비
+account 비용:카페
+account 비용:교통
+account 비용:주거
+account 비용:통신
+account 비용:의료
+account 비용:생활용품
+account 비용:문화
+account 비용:경조사
+account 비용:기타

@@ -1,0 +1,7 @@
+~ monthly
+    비용:식비      ₩400000  ; category: 변동비
+    비용:카페       ₩50000  ; category: 변동비
+    비용:교통       ₩80000  ; category: 변동비
+    비용:주거      ₩650000  ; category: 고정비
+    비용:통신       ₩55000  ; category: 고정비
+    Assets:Budget
