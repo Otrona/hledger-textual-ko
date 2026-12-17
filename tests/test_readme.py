@@ -7,6 +7,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).parent.parent
 README = REPO_ROOT / "README.md"
+README_EN = REPO_ROOT / "README.en.md"
 
 _RELATIVE_LINK_RE = re.compile(r"\[(?:[^\]]*)\]\(([^)\"'#]+)(?:\"[^\"]*\")?\)")
 
@@ -66,7 +67,7 @@ class TestNavigatingTimeDocs:
 
     def _readme(self) -> str:
         """Return the README text."""
-        return README.read_text(encoding="utf-8")
+        return README_EN.read_text(encoding="utf-8")
 
     def test_navigating_time_section_exists(self) -> None:
         """The README has a Navigating time section."""
@@ -90,7 +91,7 @@ class TestFilesWrittenDocs:
 
     def _readme(self) -> str:
         """Return the README text."""
-        return README.read_text(encoding="utf-8")
+        return README_EN.read_text(encoding="utf-8")
 
     def test_section_exists(self) -> None:
         """The section (and its anchor used by the read-only docs) exists."""

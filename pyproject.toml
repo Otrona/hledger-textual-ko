@@ -2,7 +2,7 @@
 name = "hledger-textual"
 version = "1.1.0+ko1"
 description = "hledger-textual 한국어판 - hledger 분개장을 관리하는 터미널 앱"
-readme = "README.ko.md"
+readme = "README.md"
 authors = [
     { name = "Michele Broggi", email = "213027097+thesmokinator@users.noreply.github.com" }
 ]
