@@ -250,14 +250,14 @@ class TestGitSync:
         journal.write_text("2026-01-01 Test\n    expenses  €10\n    assets\n")
 
         result = git_sync(journal)
-        assert "Committed and pushed" in result
+        assert "커밋하고 푸시했습니다" in result
 
         # Verify the commit exists
         log = subprocess.run(
             ["git", "log", "--oneline", "-1"],
             cwd=local, capture_output=True, text=True, check=True,
         )
-        assert "Update journal" in log.stdout
+        assert "분개장 업데이트" in log.stdout
 
     def test_sync_nothing_to_commit(self, tmp_path: Path):
         """When there are no changes, sync still pulls and pushes."""
@@ -276,7 +276,7 @@ class TestGitSync:
         )
 
         result = git_sync(journal)
-        assert "Nothing to commit" in result
+        assert "커밋할 변경 사항이 없어" in result
 
     def test_sync_stages_budget_file(self, tmp_path: Path):
         """Budget file is staged alongside the journal when it exists."""
@@ -287,7 +287,7 @@ class TestGitSync:
         budget.write_text("budget content")
 
         result = git_sync(journal)
-        assert "Committed and pushed" in result
+        assert "커밋하고 푸시했습니다" in result
 
         # Verify both files are in the commit
         show = subprocess.run(
@@ -333,7 +333,7 @@ class TestGitSync:
         readme.write_text("local change that conflicts\n")
         journal = local / "README.md"  # Use README.md as the "journal" for conflict
 
-        with pytest.raises(GitError, match="Rebase conflict"):
+        with pytest.raises(GitError, match="리베이스 충돌"):
             git_sync(journal)
 
     def test_sync_rebase_abort_failure_still_raises(
@@ -360,7 +360,7 @@ class TestGitSync:
         journal.write_text("content")
 
         monkeypatch.setattr("hledger_textual.git.run_git", _failing_pull)
-        with pytest.raises(GitError, match="Rebase conflict"):
+        with pytest.raises(GitError, match="리베이스 충돌"):
             git_sync(journal)
 
     def test_sync_push_fails_no_remote(self, tmp_path: Path):
